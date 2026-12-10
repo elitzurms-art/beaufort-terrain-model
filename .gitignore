@@ -1,12 +1,1 @@
-# generated models and previews (rebuild with make_beaufort_stl.py)
-contours/
-v2/
-smooth/
-send/
-preview_*.png
-# large downloaded source data
-dem/
-osm/tile_*.json
-osm/roads.json
-osm/*.png
 __pycache__/
