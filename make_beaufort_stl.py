@@ -1,15 +1,18 @@
 """Build multi-colour printable STL parts of Beaufort castle and the Litani bend from SRTM data.
 
-Usage: python -I make_beaufort_stl.py <N33E035.hgt.gz> <osm dir with buildings.npy, route.npy> <output dir>
+Usage: python -I make_beaufort_stl.py <N33E035.hgt.gz> <osm dir with buildings.npy and the ROUTES files> <output dir>
 
-For each version (contours / smooth) seven STL parts are written that share one coordinate
+For each version (contours / smooth) nine STL parts are written that share one coordinate
 system. Load all of them together in the slicer as ONE object with multiple parts and give
 each part a filament:
     1_base + 2_green              -> green
-    3_cliffs                      -> brown / tan
+    3_cliffs + 9_frame            -> brown / tan   (cliffs, flat rubble patches of destroyed houses,
+                                                    and the frame: the outer rim and all four side walls)
     4_river                       -> blue
-    5_castle + 6_houses + 7_road  -> stone (beige / light grey)
-Building locations, the Yohmor road and the castle outline are from OpenStreetMap (ODbL).
+    5_castle + 6_houses + 7_road  -> stone (beige / light grey)   (6_houses = houses / house walls,
+                                                                  7_road = roads)
+    8_roofs                       -> red   (only the villages set to red roofs)
+Building locations, the Yohmor road, the Taibeh descent road, the castle outline and village boundaries are from OpenStreetMap (ODbL).
 """
 import gzip
 import os
@@ -21,7 +24,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
 
 # ---- settings -------------------------------------------------------------
-LAT_S, LAT_N = 33.285, 33.342      # area bounds (includes the Litani bend)
+LAT_S, LAT_N = 33.268, 33.342      # area bounds (Litani bend, south to Taibeh)
 LON_W, LON_E = 35.485, 35.552
 MODEL_WIDTH_MM = 180.0             # east-west size of the print
 GRID_MM = 0.5                      # mesh resolution
@@ -29,13 +32,26 @@ Z_EXAG = 2.0                       # vertical exaggeration
 BASE_MM = 5.0                      # solid base under the lowest point
 CONTOUR_M = 20.0                   # terrace step for the "contours" version
 SKIN_MM = 1.6                      # thickness of the coloured top layer
+FRAME_MM = 3.0                     # width of the brown frame around the edge (0 = no frame)
 CLIFF_SLOPE_DEG = 27.0             # real-world slope above which terrain is "cliff" colour
 RIVER_HALF_WIDTH_MM = 1.1
 RIVER_CARVE_MM = 0.5
-ROAD_HALF_WIDTH_MM = 0.5
-HOUSE_PITCH_CELLS = 3              # one house cube per 3x3 grid cells (1.5 mm) that contain a building
-HOUSE_HEIGHT_MM = 0.9
-CASTLE_EXAG = 4.0                  # the castle is drawn this many times larger than true scale
+ROAD_HALF_WIDTH_MM = 0.8
+HOUSE_PITCH_CELLS = 5              # one house per 5x5 grid cells (2.5 mm) that contain enough buildings
+HOUSE_SIZE_CELLS = 3               # house footprint 3x3 cells = 1.5 mm, big enough to keep square corners
+HOUSE_MIN_BUILDINGS = 2            # buildings a block needs to get a house cube (drops scattered lone buildings)
+HOUSE_HEIGHT_MM = 1.2              # house top above the highest ground under it
+ROOF_MM = 0.4                      # red roof layer on top of each house (2 layers at 0.2 mm)
+ROUTES = ["route.npy", "taibeh_route.npy"]   # roads drawn in road colour: Yohmor road, Taibeh descent to the Litani
+# villages with houses: (boundary file from osm/village.py, red roofs?, standing-houses longitude cut).
+# With a cut, only buildings east of that longitude are standing houses; the rest of the village is
+# drawn as flat brown rubble patches (the state on the ground in late 2026: mostly destroyed, a few houses in the east).
+VILLAGES = [("deir_mimas.npy", True, None),
+            ("taibeh.npy", False, 35.5256),
+            ("yohmor.npy", False, 35.5243)]
+CASTLE_CLEAR_MM = 3.0              # no houses within this distance of the castle
+CASTLE_EXAG = 5.0                  # the castle is drawn this many times larger than true scale
+PREVIEW_ELEV, PREVIEW_AZIM = 55, -135  # whole-model view from the south-west, looking north-east
 CASTLE_CELL_MM = 0.25              # castle detail resolution (must divide GRID_MM)
 # Beaufort castle outline (lat, lon) from OpenStreetMap way 165393593
 CASTLE_OUTLINE = [(33.32488, 35.53217), (33.32491, 35.53245), (33.32456, 35.5324), (33.32436, 35.53241),
@@ -49,10 +65,12 @@ CASTLE_TOWERS = [(33.32488, 35.53217), (33.32491, 35.53245), (33.32381, 35.53226
                  (33.32432, 35.5317), (33.32431, 35.53247)]
 CASTLE_KEEP = (33.32412, 35.53188)
 # ---------------------------------------------------------------------------
-GREEN, CLIFF, RIVER, ROAD, HOUSE, CASTLE = 0, 1, 2, 3, 4, 5
+GREEN, CLIFF, RIVER, ROAD, HOUSE, CASTLE, FRAME = 0, 1, 2, 3, 4, 5, 6
 PART_NAMES = {GREEN: "2_green", CLIFF: "3_cliffs", RIVER: "4_river", ROAD: "7_road"}
 PREVIEW_RGB = {GREEN: (0.45, 0.52, 0.25), CLIFF: (0.66, 0.52, 0.34), RIVER: (0.20, 0.45, 0.75),
-               ROAD: (0.95, 0.80, 0.35), HOUSE: (0.93, 0.90, 0.80), CASTLE: (0.93, 0.90, 0.80)}
+               ROAD: (0.93, 0.90, 0.80), HOUSE: (0.93, 0.90, 0.80), CASTLE: (0.93, 0.90, 0.80),
+               FRAME: (0.66, 0.52, 0.34)}
+PREVIEW_ROOF_RGB = (0.75, 0.20, 0.13)
 # castle height levels in mm above its platform; level index 0 means "no castle here"
 CASTLE_Z = [-SKIN_MM, 0.6, 1.5, 2.0, 2.5, 3.25, 3.75, 4.5, 5.0]
 PODIUM, HALL, WALK, MERLON, TOWER, TOWER_M, KEEP, KEEP_M = range(1, 9)
@@ -96,7 +114,8 @@ def trace_river(dem):
     return r.astype(float), c.astype(float)
 
 
-def build(dem, terraced, buildings=None, route=None):
+def build(dem, terraced, buildings=None, routes=()):
+    """buildings: dict of (N, 2) lat/lon arrays with keys 'red', 'plain' and 'ruins'."""
     lat_mid = np.radians((LAT_S + LAT_N) / 2)
     width_m = np.radians(LON_E - LON_W) * 6371000 * np.cos(lat_mid)
     height_m = np.radians(LAT_N - LAT_S) * 6371000
@@ -145,7 +164,7 @@ def build(dem, terraced, buildings=None, route=None):
     cls = np.full((ny - 1, nx - 1), GREEN, np.int8)
     cls[cliff] = CLIFF
     cls[cells(dist) <= RIVER_HALF_WIDTH_MM] = RIVER
-    if route is not None:
+    for route in routes:
         rx, ry = to_mm(route[:, 0], route[:, 1])
         cls[cells(line_distance(rx, ry)) <= ROAD_HALF_WIDTH_MM] = ROAD
 
@@ -166,21 +185,40 @@ def build(dem, terraced, buildings=None, route=None):
         castle_c |= (np.abs(ccx - tx) < 1.25) & (np.abs(ccy - ty) < 1.25)
     castle_c = binary_closing(castle_c, iterations=1)
 
-    # houses: one cube per 3x3 block of cells that contains at least one building
-    house_c = np.zeros_like(castle_c)
-    blocked = binary_dilation(castle_c | (cls == RIVER) | (cls == ROAD), iterations=1)
-    if buildings is not None:
-        bx, by = to_mm(buildings[:, 0], buildings[:, 1])
+    # houses: one cube per block of cells that contains enough buildings, kept off cliffs and away from the castle
+    near_castle = distance_transform_edt(~castle_c) * GRID_MM <= CASTLE_CLEAR_MM
+    blocked = binary_dilation((cls == RIVER) | (cls == ROAD) | (cls == CLIFF), iterations=1) | near_castle
+
+    def block_mask(points):
+        out = np.zeros_like(castle_c)
+        if points is None or not len(points):
+            return out
+        bx, by = to_mm(points[:, 0], points[:, 1])
         p = HOUSE_PITCH_CELLS
         bi, bj = np.floor(by / GRID_MM / p).astype(int), np.floor(bx / GRID_MM / p).astype(int)
-        for i, j in set(zip(bi.tolist(), bj.tolist())):
+        blocks, counts = np.unique(np.column_stack([bi, bj]), axis=0, return_counts=True)
+        for i, j in blocks[counts >= HOUSE_MIN_BUILDINGS].tolist():
             i0, j0 = i * p, j * p
-            if i0 < 0 or j0 < 0 or i0 + 2 > ny - 1 or j0 + 2 > nx - 1 or blocked[i0:i0 + 2, j0:j0 + 2].any():
+            q = HOUSE_SIZE_CELLS
+            if i0 < 0 or j0 < 0 or i0 + q > ny - 1 or j0 + q > nx - 1 or blocked[i0:i0 + q, j0:j0 + q].any():
                 continue
-            house_c[i0:i0 + 2, j0:j0 + 2] = True
+            out[i0:i0 + q, j0:j0 + q] = True
+        return out
+
+    buildings = buildings or {}
+    roof_c = block_mask(buildings.get("red"))
+    house_c = roof_c | block_mask(buildings.get("plain"))
+    ruin_c = block_mask(buildings.get("ruins")) & ~house_c
+    cls[ruin_c] = CLIFF               # flat brown rubble patches, printed with the cliffs
     cls[house_c] = HOUSE
     cls[castle_c] = CASTLE
+    fw = int(round(FRAME_MM / GRID_MM))
+    if fw:
+        edge = np.ones(cls.shape, bool)
+        edge[fw:-fw, fw:-fw] = False
+        cls[edge] = FRAME
     cls = fix_diagonals(cls)
+    roof_c &= cls == HOUSE
 
     def cell_vertices(mask):
         v = np.zeros((ny, nx), bool)
@@ -205,10 +243,13 @@ def build(dem, terraced, buildings=None, route=None):
         v = cell_vertices(blk)
         house_top[v] = s[v].max() + HOUSE_HEIGHT_MM
     n_houses = len(set(zip((hi // p).tolist(), (hj // p).tolist())))
+    roof_v = cell_vertices(roof_c)
+    wall_top = np.where(roof_v, house_top - ROOF_MM, house_top)
 
     castle = castle_levels(cls == CASTLE, x, y, towers, tuple(float(v) for v in big(*CASTLE_KEEP)))
     info = dict(scale=scale, zmin_m=float(dem.min()), zmax_m=float(dem.max()), castle_xy=(float(cx), float(cy)),
-                platform=platform, n_houses=n_houses, house_top=house_top, castle=castle)
+                platform=platform, n_houses=n_houses, house_top=house_top, wall_top=wall_top, roof=roof_c,
+                n_ruins=int(ruin_c.sum() // HOUSE_SIZE_CELLS ** 2), castle=castle)
     return x, y, s, cls, info
 
 
@@ -373,6 +414,7 @@ def preview(path, x, y, s, cls, info):
     rgb = np.zeros(cls.shape + (3,))
     for k, col in PREVIEW_RGB.items():
         rgb[cls == k] = col
+    rgb[info["roof"]] = PREVIEW_ROOF_RGB
 
     def cell_max(v):
         return np.maximum.reduce([v[:-1, :-1], v[:-1, 1:], v[1:, 1:], v[1:, :-1]])
@@ -389,21 +431,22 @@ def preview(path, x, y, s, cls, info):
     ls = LightSource(315, 45)
     shaded = ls.shade_rgb(rgb, sc, vert_exag=1.0, dx=GRID_MM, dy=GRID_MM, blend_mode="soft")
 
-    fig = plt.figure(figsize=(20, 9))
-    ax = fig.add_subplot(131)
+    fig = plt.figure(figsize=(24, 10))
+    grid = fig.add_gridspec(1, 3, width_ratios=(1, 1.8, 0.8))
+    ax = fig.add_subplot(grid[0])
     ax.imshow(shaded, origin="lower", extent=[0, x.max(), 0, y.max()])
     ax.set_title("top view (north up)")
     ax.set_xlabel("mm")
-    ax = fig.add_subplot(132, projection="3d")
+    ax = fig.add_subplot(grid[1], projection="3d")
     X, Y = np.meshgrid(x[:-1], y[:-1])
     ax.plot_surface(X, Y, sc, facecolors=shaded, rstride=1, cstride=1, linewidth=0, antialiased=False, shade=False)
     ax.set_box_aspect((np.ptp(x), np.ptp(y), sc.max()))
-    ax.view_init(elev=42, azim=-70)
+    ax.view_init(elev=PREVIEW_ELEV, azim=PREVIEW_AZIM)
     ax.set_axis_off()
     ax.set_title("whole model")
 
     # castle close-up: every fine cell drawn as a flat-topped column
-    ax = fig.add_subplot(133, projection="3d")
+    ax = fig.add_subplot(grid[2], projection="3d")
     lev = np.pad(c["lev"], 1)
     hz = np.array([0.0] + CASTLE_Z[1:])[lev]
     xe = np.concatenate([[c["xs"][0] - CASTLE_CELL_MM], c["xs"], [c["xs"][-1] + CASTLE_CELL_MM]])
@@ -424,24 +467,37 @@ def main():
     dem_path, osm, out = sys.argv[1], sys.argv[2], sys.argv[3]
     dem = load_dem(dem_path)
     buildings = np.load(os.path.join(osm, "buildings.npy"))
-    route = np.load(os.path.join(osm, "route.npy"))
+    from matplotlib.path import Path
+    groups = {"red": [], "plain": [], "ruins": []}
+    for boundary, red, cut in VILLAGES:
+        b = buildings[Path(np.load(os.path.join(osm, boundary))).contains_points(buildings)]
+        standing = b[:, 1] >= cut if cut is not None else np.ones(len(b), bool)
+        groups["red" if red else "plain"].append(b[standing])
+        groups["ruins"].append(b[~standing])
+    buildings = {k: np.concatenate(v) for k, v in groups.items()}
+    routes = [np.load(os.path.join(osm, f)) for f in ROUTES]
     for name, terraced in (("contours", True), ("smooth", False)):
         folder = os.path.join(out, name)
         os.makedirs(folder, exist_ok=True)
-        x, y, s, cls, info = build(dem, terraced, buildings, route)
-        parts = {"1_base": base_mesh(x, y, s - SKIN_MM)}
+        x, y, s, cls, info = build(dem, terraced, buildings, routes)
+        ground = np.zeros_like(s)
+        parts = {"1_base": skin_mesh(x, y, s - SKIN_MM, ground, cls != FRAME) if FRAME_MM else base_mesh(x, y, s - SKIN_MM)}
+        if FRAME_MM:
+            parts["9_frame"] = skin_mesh(x, y, s, ground, cls == FRAME)
         for k, part in PART_NAMES.items():
             parts[part] = skin_mesh(x, y, s, s - SKIN_MM, cls == k)
-        parts["6_houses"] = skin_mesh(x, y, info["house_top"], s - SKIN_MM, cls == HOUSE)
+        parts["6_houses"] = skin_mesh(x, y, info["wall_top"], s - SKIN_MM, cls == HOUSE)
+        parts["8_roofs"] = skin_mesh(x, y, info["house_top"], info["house_top"] - ROOF_MM, info["roof"])
         parts["5_castle"] = castle_mesh(info["castle"], info["platform"])
         top = max(t[:, :, 2].max() for t in parts.values())
-        print(f"{name}: {x.max():.0f} x {y.max():.0f} x {top:.1f} mm, {info['n_houses']} house cubes")
+        print(f"{name}: {x.max():.0f} x {y.max():.0f} x {top:.1f} mm, {info['n_houses']} house cubes ({int(info['roof'].sum() // HOUSE_SIZE_CELLS ** 2)} red-roofed), {info['n_ruins']} ruin patches")
         for part in sorted(parts):
             ok, vol = check_watertight(parts[part])
             write_stl(os.path.join(folder, f"{part}.stl"), parts[part])
             print(f"  {part}: {len(parts[part])} triangles, watertight={ok}, volume={vol / 1000:.2f} cm3")
         preview(os.path.join(out, f"preview_{name}.png"), x, y, s, cls, info)
-    inside = ((buildings[:, 0] > LAT_S) & (buildings[:, 0] < LAT_N) & (buildings[:, 1] > LON_W) & (buildings[:, 1] < LON_E))
+    allb = np.concatenate(list(buildings.values()))
+    inside = (allb[:, 0] > LAT_S) & (allb[:, 0] < LAT_N) & (allb[:, 1] > LON_W) & (allb[:, 1] < LON_E)
     print(f"elevation {info['zmin_m']:.0f}-{info['zmax_m']:.0f} m, scale 1:{1000 / info['scale']:.0f}, "
           f"{int(inside.sum())} mapped buildings in frame, castle at x={info['castle_xy'][0]:.0f} y={info['castle_xy'][1]:.0f} mm")
 

@@ -1,5 +1,6 @@
 # generated models and previews (rebuild with make_beaufort_stl.py)
 contours/
+v2/
 smooth/
 send/
 preview_*.png
